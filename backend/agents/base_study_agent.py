@@ -5,12 +5,10 @@ import anthropic
 import os
 import sys
 
-# Try to import from existing orchestrator
-_ORCHESTRATOR_PATH = os.getenv(
-    "ORCHESTRATOR_PATH",
-    "/c/Users/משתמש/OneDrive/Desktop/AI/Agents/Agents/orchestrator"
-)
-sys.path.insert(0, _ORCHESTRATOR_PATH)
+# Try to import from an external orchestrator, only when explicitly configured.
+_ORCHESTRATOR_PATH = os.getenv("ORCHESTRATOR_PATH", "")
+if _ORCHESTRATOR_PATH and os.path.isdir(_ORCHESTRATOR_PATH):
+    sys.path.insert(0, _ORCHESTRATOR_PATH)
 
 try:
     from orchestrator.agents.base_agent import Agent as BaseAgent
