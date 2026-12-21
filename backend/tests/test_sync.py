@@ -21,20 +21,30 @@ from unittest.mock import MagicMock
 
 
 class TestSyncAll:
-    def test_rejects_non_list_courses(self, client):
-        res = client.post("/api/sync/all", json={"courses": "not a list"})
+    def test_401_without_verified_token(self, client):
+        res = client.post("/api/sync/all", json={"courses": []})
+        assert res.status_code == 401
+
+    def test_403_for_non_owner(self, user_client):
+        """The scrapers use the owner's shared Moodle session."""
+        res = user_client.post("/api/sync/all", json={"courses": []})
+        assert res.status_code == 403
+
+
+    def test_rejects_non_list_courses(self, owner_client):
+        res = owner_client.post("/api/sync/all", json={"courses": "not a list"})
         assert res.status_code == 400
         body = res.get_json()
         assert body["error"] == "bad_request"
 
-    def test_empty_courses_returns_empty_results(self, client, mocker):
+    def test_empty_courses_returns_empty_results(self, owner_client, mocker):
         # Stub the scrapers — they should not be called with empty input
         # for materials/grades (assignments still gets a no-op call).
         mocker.patch("routes.sync.scrape_all_assignments", return_value={"assignments": []})
         mocker.patch("routes.sync.scrape_grades", return_value={"grades": []})
         mocker.patch("routes.sync.scrape_course_materials", return_value={"materials": []})
 
-        res = client.post("/api/sync/all", json={"courses": []})
+        res = owner_client.post("/api/sync/all", json={"courses": []})
         assert res.status_code == 200
         body = res.get_json()
         assert body["courses_scanned"] == 0
@@ -42,7 +52,7 @@ class TestSyncAll:
         assert body["totals"] == {"new_assignments": 0, "new_files": 0, "new_grades": 0, "new_announcements": 0}
         assert "synced_at" in body
 
-    def test_first_sync_surfaces_everything(self, client, mocker, supabase_mock):
+    def test_first_sync_surfaces_everything(self, owner_client, mocker, supabase_mock):
         """A course with no `last_synced_at` is treated as never-synced,
         so every scraper hit ends up in the response."""
         mocker.patch("routes.sync.scrape_all_assignments", return_value={
@@ -68,7 +78,7 @@ class TestSyncAll:
             ],
         })
 
-        res = client.post("/api/sync/all", json={
+        res = owner_client.post("/api/sync/all", json={
             "courses": [{
                 "course_id": "uuid-1",
                 "moodle_id": "1001",
@@ -88,7 +98,7 @@ class TestSyncAll:
         assert result["error"] is None
         assert body["totals"] == {"new_assignments": 2, "new_files": 1, "new_grades": 1, "new_announcements": 0}
 
-    def test_filters_assignments_by_last_synced_at(self, client, mocker, supabase_mock):
+    def test_filters_assignments_by_last_synced_at(self, owner_client, mocker, supabase_mock):
         """An assignment with `deadline` earlier than the cutoff is filtered out."""
         cutoff = datetime.now(timezone.utc) - timedelta(days=7)
         old_deadline = (cutoff - timedelta(days=30)).isoformat()
@@ -105,7 +115,7 @@ class TestSyncAll:
         mocker.patch("routes.sync.scrape_grades", return_value={"grades": []})
         mocker.patch("routes.sync.scrape_course_materials", return_value={"materials": []})
 
-        res = client.post("/api/sync/all", json={
+        res = owner_client.post("/api/sync/all", json={
             "courses": [{
                 "course_id": "uuid-2",
                 "moodle_id": "200",
@@ -118,7 +128,7 @@ class TestSyncAll:
         assert "new hw" in new_titles
         assert "old hw" not in new_titles
 
-    def test_per_course_materials_failure_does_not_sink_batch(self, client, mocker, supabase_mock):
+    def test_per_course_materials_failure_does_not_sink_batch(self, owner_client, mocker, supabase_mock):
         """If scrape_course_materials raises for one course, the other
         courses still come back populated and the failing course just has
         empty `new_files` (the assignments/grades for it still resolve)."""
@@ -135,7 +145,7 @@ class TestSyncAll:
             return {"materials": [{"title": "ok file", "url": "u"}]}
         mocker.patch("routes.sync.scrape_course_materials", side_effect=materials_side_effect)
 
-        res = client.post("/api/sync/all", json={
+        res = owner_client.post("/api/sync/all", json={
             "courses": [
                 {"course_id": "u-ok", "moodle_id": "A", "title": "OK Course",
                  "source_url": "https://moodle/ok"},
@@ -152,7 +162,7 @@ class TestSyncAll:
         # Broken course returned with empty files — failure was swallowed
         assert names["Broken Course"]["new_files"] == []
 
-    def test_updates_last_synced_at_in_supabase(self, client, mocker, supabase_mock):
+    def test_updates_last_synced_at_in_supabase(self, owner_client, mocker, supabase_mock):
         """On success the route writes `last_synced_at = now` to the
         supabase `courses` row, scoped to the user_id."""
         mocker.patch("routes.sync.scrape_all_assignments", return_value={"assignments": []})
@@ -166,7 +176,7 @@ class TestSyncAll:
         update_mock.return_value = update_chain
         supabase_mock.table.return_value.update = update_mock
 
-        client.post("/api/sync/all", json={
+        owner_client.post("/api/sync/all", json={
             "courses": [{"course_id": "uuid-3", "moodle_id": "300", "title": "X"}],
         })
 
@@ -175,7 +185,7 @@ class TestSyncAll:
         called_with = update_mock.call_args[0][0]
         assert "last_synced_at" in called_with
 
-    def test_global_scrape_failure_still_returns_per_course_results(self, client, mocker, supabase_mock):
+    def test_global_scrape_failure_still_returns_per_course_results(self, owner_client, mocker, supabase_mock):
         """If scrape_all_assignments itself blows up, each course should
         still come back with empty assignments rather than the whole route
         500-ing — the user can still see materials/grades."""
@@ -183,14 +193,14 @@ class TestSyncAll:
         mocker.patch("routes.sync.scrape_grades", return_value={"grades": []})
         mocker.patch("routes.sync.scrape_course_materials", return_value={"materials": []})
 
-        res = client.post("/api/sync/all", json={
+        res = owner_client.post("/api/sync/all", json={
             "courses": [{"course_id": "u", "moodle_id": "1", "title": "X"}],
         })
         assert res.status_code == 200
         body = res.get_json()
         assert body["results"][0]["new_assignments"] == []
 
-    def test_short_circuits_when_moodle_not_connected(self, client, mocker, supabase_mock):
+    def test_short_circuits_when_moodle_not_connected(self, owner_client, mocker, supabase_mock):
         """When BOTH global scrapers return the 'לא מחובר' error pattern,
         the route short-circuits with moodle_connected=false so the modal
         can show a 'connect Moodle' CTA instead of silent empty results."""
@@ -204,7 +214,7 @@ class TestSyncAll:
         # must skip that work entirely.
         mat_mock = mocker.patch("routes.sync.scrape_course_materials")
 
-        res = client.post("/api/sync/all", json={
+        res = owner_client.post("/api/sync/all", json={
             "courses": [
                 {"course_id": "u1", "moodle_id": "1", "title": "X", "source_url": "https://m/1"},
                 {"course_id": "u2", "moodle_id": "2", "title": "Y", "source_url": "https://m/2"},
@@ -217,7 +227,7 @@ class TestSyncAll:
         assert body["results"] == []
         assert mat_mock.call_count == 0  # short-circuit avoided the per-course loop
 
-    def test_one_scraper_failing_is_not_treated_as_not_connected(self, client, mocker, supabase_mock):
+    def test_one_scraper_failing_is_not_treated_as_not_connected(self, owner_client, mocker, supabase_mock):
         """If only one of the two global scrapers reports 'not connected',
         treat it as a transient and continue — could be a real account that
         just has stale grades cookies but valid Moodle ones."""
@@ -227,7 +237,7 @@ class TestSyncAll:
         })
         mocker.patch("routes.sync.scrape_course_materials", return_value={"materials": []})
 
-        res = client.post("/api/sync/all", json={
+        res = owner_client.post("/api/sync/all", json={
             "courses": [{"course_id": "u", "moodle_id": "1", "title": "X"}],
         })
         body = res.get_json()

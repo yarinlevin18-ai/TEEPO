@@ -141,6 +141,9 @@ export async function runSync(opts: RunSyncOptions): Promise<RunSyncResult> {
     if (res.status === 401) {
       return { kind: 'error', error: 'הסשן פג. צא והתחבר מחדש כדי לסנכרן.' }
     }
+    if (res.status === 403) {
+      return { kind: 'error', error: 'לחשבון הזה אין הרשאה לסנכרון Moodle בשרת הזה.' }
+    }
     if (!res.ok) {
       const detail = await res.text().catch(() => '')
       return { kind: 'error', error: detail.slice(0, 200) || `HTTP ${res.status}` }

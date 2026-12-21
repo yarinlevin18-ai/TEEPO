@@ -71,7 +71,7 @@ from typing import Any
 from flask import Blueprint, jsonify, request
 
 from config import logger
-from routes.api import _user_id
+from services.auth_guard import require_owner
 from services import supabase_client as db
 from services.moodle_scraper import (
     scrape_all_assignments,
@@ -139,15 +139,18 @@ def _is_new(item: dict, cutoff: datetime | None, *date_keys: str) -> bool:
 
 @sync.post("/all")
 def sync_all():
-    """See module docstring for contract."""
+    """See module docstring for contract.
+
+    The scrapers use the single shared Moodle session built from the
+    owner's env credentials, so only TEEPO_OWNER_USER_IDS may call this
+    (401 without a verified token, 403 for anyone else).
+    """
+    user_id = require_owner()
+
     body = request.get_json(silent=True) or {}
     incoming = body.get("courses") or []
     if not isinstance(incoming, list):
         return jsonify({"error": "bad_request", "detail": "courses must be a list"}), 400
-
-    user_id = _user_id()
-    if not user_id:
-        return jsonify({"error": "unauthorized"}), 401
 
     now = datetime.now(timezone.utc)
     now_iso = now.isoformat()

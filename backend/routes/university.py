@@ -8,6 +8,7 @@ import threading
 from urllib.parse import urlparse
 from flask import Blueprint, request, jsonify
 from services import moodle_scraper
+from services.auth_guard import is_owner, require_owner, require_user
 from config import (
     UNIVERSITY_USERNAME,
     UNIVERSITY_PASSWORD,
@@ -49,10 +50,48 @@ def _is_university_url(url: str) -> bool:
         return False
     if not ALLOWED_UNIVERSITY_DOMAINS:
         return False  # no LMS configured — reject everything
-    parsed = urlparse(url)
-    return any(parsed.hostname and parsed.hostname.endswith(d) for d in ALLOWED_UNIVERSITY_DOMAINS)
+    host = (urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    # Exact host or a real subdomain — "evilbgu.ac.il" must not match "bgu.ac.il".
+    return any(host == d or host.endswith("." + d) for d in ALLOWED_UNIVERSITY_DOMAINS)
 
 university = Blueprint("university", __name__, url_prefix="/api/university")
+
+# ── Access control ────────────────────────────────────────────────────
+# Most routes here drive ONE shared Moodle/portal session, built from the
+# owner's env credentials (UNIVERSITY_USERNAME/PASSWORD) and stored in
+# bgu_sessions. Anyone who can call them reads or overwrites the owner's
+# university account, so they are limited to TEEPO_OWNER_USER_IDS.
+#
+#   public  — no auth (non-secret status/config the UI needs before login)
+#   user    — verified Supabase user; data is scoped to that user
+#   default — verified user on the owner allowlist (fails closed)
+_PUBLIC_ENDPOINTS = frozenset({
+    "university.connection_status",
+    "university.get_mode",
+    "university.lms_info",
+})
+_USER_ENDPOINTS = frozenset({
+    "university.parse_portal",        # parses HTML the caller sends
+    "university.get_grades",          # live scrape only for owners (see route)
+    "university.get_degree_settings",
+    "university.save_degree_settings",
+})
+
+
+@university.before_request
+def _enforce_access():
+    if request.method == "OPTIONS" or request.endpoint is None:
+        return None
+    if request.endpoint in _PUBLIC_ENDPOINTS:
+        return None
+    if request.endpoint in _USER_ENDPOINTS:
+        require_user()
+        return None
+    require_owner()
+    return None
+
 
 # Track login progress (rehydrated from Supabase at import time — see _init_login_status below).
 # Render's free tier restarts drop in-memory state, so this dict is NOT the source of truth —
@@ -264,13 +303,9 @@ def parse_portal():
         result = moodle_scraper.parse_portal_html(html, url, title)
         grades = result.get("grades", [])
 
-        # Persist grades to Supabase
+        # Persist grades to Supabase for the verified caller
         if grades:
-            user_id = None
-            try:
-                user_id = _user_id()
-            except Exception:
-                pass  # No auth — still return grades but don't persist
+            user_id = _user_id()
 
             if user_id:
                 from datetime import datetime as _dt
@@ -431,9 +466,10 @@ def get_grades():
     except Exception as e:
         logger.debug(f"[grades] DB load failed: {e}")
 
-    # 2. Try live fetch and merge new grades
+    # 2. Try live fetch and merge new grades. The scraper reads the shared
+    #    owner session, so only owners get (and persist) live grades.
     try:
-        live = moodle_scraper.scrape_grades()
+        live = moodle_scraper.scrape_grades() if is_owner(user_id) else {}
         if live.get("grades"):
             from datetime import datetime as _dt
             for g in live["grades"]:
