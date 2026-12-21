@@ -27,7 +27,8 @@ ALTER TABLE courses ADD COLUMN IF NOT EXISTS academic_year TEXT;
 ALTER TABLE course_notes ENABLE ROW LEVEL SECURITY;
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_course_notes') THEN
-    CREATE POLICY service_all_course_notes ON course_notes FOR ALL USING (true) WITH CHECK (true);
+    -- Scoped to service_role (was open to anon). migrate_007 drops it entirely.
+    CREATE POLICY service_all_course_notes ON course_notes FOR ALL TO service_role USING (true) WITH CHECK (true);
   END IF;
 END $$;
 

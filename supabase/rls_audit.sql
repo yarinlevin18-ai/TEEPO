@@ -17,6 +17,7 @@ WHERE n.nspname = 'public'
 ORDER BY c.relrowsecurity ASC, c.relname;
 
 -- 2) Tables with RLS enabled but NO policies (= locked out entirely, usually a bug)
+--    Expected exceptions: bgu_sessions and user_google_tokens (service-role only).
 SELECT
   c.relname AS table_name,
   COUNT(p.polname) AS policy_count,
@@ -45,6 +46,31 @@ FROM pg_policies
 WHERE schemaname = 'public'
 ORDER BY tablename, policyname;
 
--- 4) Sanity: service_role bypass check
+-- 4) Open policies: any USING (true) / WITH CHECK (true) that also applies to
+--    anon or authenticated (or PUBLIC, i.e. no TO role). Only the catalog
+--    tables' public SELECT should show up here. Anything else = BAD.
+SELECT
+  tablename,
+  policyname,
+  cmd,
+  roles,
+  CASE
+    WHEN tablename IN ('bgu_departments', 'bgu_tracks', 'bgu_course_catalog') AND cmd = 'SELECT' THEN 'OK — public catalog read'
+    ELSE 'BAD — open policy'
+  END AS status
+FROM pg_policies
+WHERE schemaname = 'public'
+  AND (qual = 'true' OR with_check = 'true')
+  AND (roles && ARRAY['public', 'anon', 'authenticated']::name[])
+ORDER BY status DESC, tablename;
+
+-- 5) bgu_sessions must not be reachable with the anon/authenticated keys
+SELECT grantee, privilege_type,
+  'BAD — revoke (see migrate_007)' AS status
+FROM information_schema.role_table_grants
+WHERE table_schema = 'public' AND table_name = 'bgu_sessions'
+  AND grantee IN ('anon', 'authenticated');
+
+-- 6) Sanity: service_role bypass check
 -- (Service role bypasses RLS by design — confirm service key is NEVER exposed client-side.)
 SELECT 'Reminder: SUPABASE_SERVICE_ROLE_KEY must live only in backend env. Never in frontend.' AS reminder;

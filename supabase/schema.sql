@@ -246,3 +246,15 @@ CREATE TABLE IF NOT EXISTS user_google_tokens (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE user_google_tokens ENABLE ROW LEVEL SECURITY;
+
+-- ============================================================
+-- RLS HARDENING (migrate_007_drop_open_policies.sql)
+-- Drops every open service_all_* policy (FOR ALL USING (true) with no TO
+-- role, which applied to the anon key). After it:
+--   * bgu_sessions: RLS on, no policies, no anon/authenticated grants.
+--   * bgu_departments / bgu_tracks / bgu_course_catalog: public SELECT only.
+--   * Tables with user_id: one <table>_own policy, TO authenticated,
+--     auth.uid()::text = user_id::text (USING + WITH CHECK).
+--   * lessons / assignment_tasks / quiz_questions: owner via parent row.
+-- The backend uses the service-role key, which bypasses RLS.
+-- ============================================================

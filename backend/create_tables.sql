@@ -208,52 +208,11 @@ ALTER TABLE agent_conversations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE student_grades ENABLE ROW LEVEL SECURITY;
 ALTER TABLE degree_settings ENABLE ROW LEVEL SECURITY;
 
--- Service role policy (backend uses service role key, so it bypasses RLS)
--- But add explicit policies for anon/authenticated access if needed later
-DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_bgu_sessions') THEN
-    CREATE POLICY service_all_bgu_sessions ON bgu_sessions FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_courses') THEN
-    CREATE POLICY service_all_courses ON courses FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_lessons') THEN
-    CREATE POLICY service_all_lessons ON lessons FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_study_tasks') THEN
-    CREATE POLICY service_all_study_tasks ON study_tasks FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_assignments') THEN
-    CREATE POLICY service_all_assignments ON assignments FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_assignment_tasks') THEN
-    CREATE POLICY service_all_assignment_tasks ON assignment_tasks FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_quizzes') THEN
-    CREATE POLICY service_all_quizzes ON quizzes FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_quiz_questions') THEN
-    CREATE POLICY service_all_quiz_questions ON quiz_questions FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_quiz_attempts') THEN
-    CREATE POLICY service_all_quiz_attempts ON quiz_attempts FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_study_sessions') THEN
-    CREATE POLICY service_all_study_sessions ON study_sessions FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_agent_conversations') THEN
-    CREATE POLICY service_all_agent_conversations ON agent_conversations FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_course_notes') THEN
-    CREATE POLICY service_all_course_notes ON course_notes FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_student_grades') THEN
-    CREATE POLICY service_all_student_grades ON student_grades FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_degree_settings') THEN
-    CREATE POLICY service_all_degree_settings ON degree_settings FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-END $$;
+-- No permissive policies here on purpose. The backend uses the service-role
+-- key, which bypasses RLS, so it needs none. A policy without a TO role
+-- (e.g. FOR ALL USING (true)) would apply to the public anon key too and
+-- expose every user's rows. Owner-scoped policies are added in
+-- migrate_007_drop_open_policies.sql; bgu_sessions stays service-role only.
 
 -- Confirmation
 SELECT 'All tables, indexes, and RLS policies created successfully' AS result;

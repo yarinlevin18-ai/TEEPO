@@ -77,8 +77,9 @@ Run the SQL files in `supabase/` and `backend/` against your Supabase project, i
 2. `backend/create_tables.sql`
 3. `backend/create_catalog_tables.sql`
 4. `backend/migrate_001.sql`
-5. `backend/migrate_002.sql`
-6. `supabase/rls_audit.sql` (verify RLS policies)
+5. `backend/migrate_002.sql` through `backend/migrate_006.sql`, in order
+6. `backend/migrate_007_drop_open_policies.sql` (removes the old open `service_all_*` policies; owner-only RLS)
+7. `supabase/rls_audit.sql` (verify RLS policies)
 
 ## Run locally
 
