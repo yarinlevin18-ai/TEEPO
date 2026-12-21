@@ -26,6 +26,9 @@ concurrency:
   group: render-keepalive
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   ping:
     runs-on: ubuntu-latest

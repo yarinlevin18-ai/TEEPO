@@ -16,6 +16,9 @@ concurrency:
   group: test-backend-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   pytest:
     name: pytest
