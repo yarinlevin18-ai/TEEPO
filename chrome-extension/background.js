@@ -24,6 +24,39 @@
 const TEEPO_BASE = 'https://bgu-study-organizer.vercel.app'
 const DRIVE_UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files'
 
+// Website origins allowed to use the external bridge. Keep in sync with
+// `externally_connectable.matches` in manifest.json.
+const ALLOWED_EXTERNAL_ORIGINS = new Set([
+  'https://bgu-study-organizer.vercel.app',
+  'https://teepo.app',
+])
+
+// University hosts the bridge may download files from (with the user's
+// cookies). Mirrors the university entries in manifest host_permissions.
+const ALLOWED_FILE_HOST_SUFFIXES = ['bgu.ac.il', 'tau.ac.il']
+
+/** https URL on a configured university host (exact or real subdomain). */
+function isAllowedUniversityFileUrl(raw) {
+  let u
+  try {
+    u = new URL(raw)
+  } catch {
+    return false
+  }
+  if (u.protocol !== 'https:' || u.username || u.password) return false
+  const host = u.hostname.toLowerCase()
+  return ALLOWED_FILE_HOST_SUFFIXES.some((d) => host === d || host.endsWith(`.${d}`))
+}
+
+function senderOrigin(sender) {
+  if (sender?.origin) return sender.origin
+  try {
+    return sender?.url ? new URL(sender.url).origin : ''
+  } catch {
+    return ''
+  }
+}
+
 // ── Config helpers ────────────────────────────────────────────────────────
 
 async function getConfig() {
@@ -195,7 +228,7 @@ async function resolveFolder({ courseId, kind = 'lessons' }) {
  * also have cookies, but the worker has the same cookie jar AND can
  * stream directly to Drive without a base64 round-trip.
  */
-async function uploadFile({ folderId, sourceUrl, dataUrl, filename, mimeType }) {
+async function uploadFile({ folderId, sourceUrl, dataUrl, filename, mimeType, isAllowedSource }) {
   // Use the website's Google token so the uploaded file ends up in the
   // same drive.file-scope namespace as the folder (= visible on /summaries).
   // chrome.identity's token is the extension's app and would create files
@@ -209,6 +242,10 @@ async function uploadFile({ folderId, sourceUrl, dataUrl, filename, mimeType }) 
     blob = await res.blob()
   } else if (sourceUrl) {
     const res = await fetch(sourceUrl, { credentials: 'include' })
+    // A redirect off the allowed hosts must not be uploaded either.
+    if (isAllowedSource && !isAllowedSource(res.url || sourceUrl)) {
+      throw new Error('source redirected to a host that is not allowed')
+    }
     if (!res.ok) throw new Error(`source ${res.status}`)
     blob = await res.blob()
   } else {
@@ -351,7 +388,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 // (its service worker shares the user's cookie jar for host_permissions
 // origins) and the *website's* Google token for the Drive upload — same
 // double-token dance the popup flow already does.
-chrome.runtime.onMessageExternal.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessageExternal.addListener((msg, sender, sendResponse) => {
+  // externally_connectable already limits who can reach us; check again so
+  // a manifest edit can't silently widen it.
+  if (!ALLOWED_EXTERNAL_ORIGINS.has(senderOrigin(sender))) {
+    sendResponse({ ok: false, error: 'origin_not_allowed' })
+    return false
+  }
   ;(async () => {
     try {
       switch (msg?.type) {
@@ -366,6 +409,10 @@ chrome.runtime.onMessageExternal.addListener((msg, _sender, sendResponse) => {
         case 'TEEPO_SYNC_FILE': {
           if (!msg.file?.url || !msg.file?.filename) {
             sendResponse({ ok: false, error: 'missing file.url or file.filename' })
+            return
+          }
+          if (!isAllowedUniversityFileUrl(msg.file.url)) {
+            sendResponse({ ok: false, error: 'file_url_not_allowed' })
             return
           }
           if (!msg.courseId) {
@@ -386,6 +433,7 @@ chrome.runtime.onMessageExternal.addListener((msg, _sender, sendResponse) => {
               sourceUrl: msg.file.url,
               filename: msg.file.filename,
               mimeType: msg.file.mimeType,
+              isAllowedSource: isAllowedUniversityFileUrl,
             })
             sendResponse({ ok: true, file })
           } catch (e) {
