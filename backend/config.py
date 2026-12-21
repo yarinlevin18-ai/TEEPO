@@ -6,7 +6,7 @@ load_dotenv()
 
 # ── Logging ────────────────────────────────────────────────────────────
 FLASK_ENV = os.getenv("FLASK_ENV", "development")
-IS_PRODUCTION = FLASK_ENV == "production" or os.getenv("RENDER", "")
+IS_PRODUCTION = FLASK_ENV == "production" or bool(os.getenv("RENDER", ""))
 
 logging.basicConfig(
     level=logging.INFO if IS_PRODUCTION else logging.DEBUG,
@@ -57,6 +57,29 @@ GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 # Path to the existing orchestrator agents (empty = use direct Claude calls)
 ORCHESTRATOR_PATH = os.getenv("ORCHESTRATOR_PATH", "")
 
+# ── Security ──────────────────────────────────────────────────────────
+# Dev-only escape hatch: when NOT in production AND this is "1", requests
+# without a verified Supabase token may identify themselves with the
+# X-User-Id header. Ignored in production.
+ALLOW_DEV_USER_HEADER = os.getenv("ALLOW_DEV_USER_HEADER", "") == "1"
+
+# Comma-separated Supabase user ids allowed to use the single shared
+# Moodle/portal session (built from UNIVERSITY_USERNAME/PASSWORD). Empty =
+# nobody (fail closed).
+TEEPO_OWNER_USER_IDS = frozenset(
+    u.strip() for u in os.getenv("TEEPO_OWNER_USER_IDS", "").split(",") if u.strip()
+)
+
+# Comma-separated list of exact browser origins allowed by CORS (REST and
+# Socket.IO). Empty = the production frontend defaults in app.py.
+ALLOWED_ORIGINS = [
+    o.strip().rstrip("/") for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()
+]
+
+# Log in to Moodle/portal with the env credentials when the server boots.
+# Off unless explicitly "1".
+AUTO_LOGIN_ON_STARTUP = os.getenv("AUTO_LOGIN_ON_STARTUP", "") == "1"
+
 # ── Startup validation ────────────────────────────────────────────────
 def validate_config():
     """Log warnings for missing credentials on startup."""
@@ -76,6 +99,11 @@ def validate_config():
 
     if IS_PRODUCTION and FLASK_SECRET_KEY == "dev-secret-change-in-production":
         logger.error("FLASK_SECRET_KEY is using the default value in production!")
+
+    if (UNIVERSITY_USERNAME or UNIVERSITY_PASSWORD) and not TEEPO_OWNER_USER_IDS:
+        logger.warning(
+            "TEEPO_OWNER_USER_IDS is empty — shared Moodle/portal routes will return 403."
+        )
 
     if ORCHESTRATOR_PATH and not os.path.exists(ORCHESTRATOR_PATH):
         logger.warning(

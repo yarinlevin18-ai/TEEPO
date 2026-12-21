@@ -15,59 +15,22 @@ from flask import Blueprint, request, jsonify
 from orchestrator_wrapper import get_orchestrator
 from services import supabase_client as db
 from config import logger
+from services.auth_guard import breakdown_rate_limiter, require_user
 
 MAX_TITLE = 500
 MAX_CONTENT = 50000
 
 api = Blueprint("api", __name__, url_prefix="/api")
 
-# Cache verified tokens for 5 minutes to avoid hitting Supabase auth on every request
-_token_cache: dict = {}  # token -> (user_id, expiry_time)
 
+def _user_id() -> str:
+    """Verified Supabase user id for this request.
 
-def _user_id():
-    """Extract and verify user_id from Supabase JWT in Authorization header."""
-    import time
-    auth = request.headers.get("Authorization", "")
-    if auth.startswith("Bearer "):
-        token = auth[7:]
-
-        # Check cache first
-        cached = _token_cache.get(token)
-        if cached and cached[1] > time.time():
-            return cached[0]
-
-        # Verify via Supabase auth.get_user()
-        try:
-            client = db.get_client()
-            user_response = client.auth.get_user(token)
-            if user_response and user_response.user:
-                user_id = user_response.user.id
-                # Cache for 5 minutes
-                _token_cache[token] = (user_id, time.time() + 300)
-                # Clean old cache entries periodically
-                if len(_token_cache) > 100:
-                    now = time.time()
-                    expired = [k for k, v in _token_cache.items() if v[1] < now]
-                    for k in expired:
-                        del _token_cache[k]
-                return user_id
-        except Exception as e:
-            logger.debug(f"Token verification failed: {e}")
-
-        # Fallback: decode claims without verification (for dev/debugging)
-        try:
-            from jose import jwt as _jwt
-            payload = _jwt.get_unverified_claims(token)
-            uid = payload.get("sub")
-            if uid:
-                logger.warning(f"Using unverified JWT for user {uid[:8]}...")
-                return uid
-        except Exception:
-            pass
-
-    # dev fallback — only works when no token is sent
-    return request.headers.get("X-User-Id", "dev-user")
+    Aborts with 401 JSON when the Authorization bearer token is missing or
+    not verified by Supabase. See services/auth_guard.py for the dev-only
+    ALLOW_DEV_USER_HEADER escape hatch.
+    """
+    return require_user()
 
 
 # ------------------------------------------------------------------ #
@@ -79,12 +42,17 @@ def breakdown_assignment():
     """Ask the LLM to break an assignment into ordered subtasks.
 
     Pure-compute endpoint. The client takes the returned `tasks` and writes
-    them into Drive DB.
+    them into Drive DB. Requires a verified user and is rate limited per
+    user because every call spends Claude tokens.
     """
-    body = request.get_json() or {}
-    title = body.get("title", "")
-    description = body.get("description", "")
-    deadline = body.get("deadline", "")
+    user_id = _user_id()
+    if not breakdown_rate_limiter.allow(user_id):
+        return jsonify({"error": "rate_limited", "message": "יותר מדי בקשות. נסה שוב בעוד כמה דקות."}), 429
+
+    body = request.get_json(silent=True) or {}
+    title = str(body.get("title", ""))[:MAX_TITLE]
+    description = str(body.get("description", ""))[:MAX_CONTENT]
+    deadline = str(body.get("deadline", ""))[:64]
 
     orch = get_orchestrator()
     result = orch.breakdown_assignment(title, description, deadline)
