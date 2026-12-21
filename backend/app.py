@@ -8,7 +8,16 @@ from flask import Flask
 from flask_socketio import SocketIO
 from flask_cors import CORS
 
-from config import FLASK_SECRET_KEY, FLASK_ENV, IS_PRODUCTION, UNIVERSITY_USERNAME, UNIVERSITY_PASSWORD, logger
+from config import (
+    ALLOWED_ORIGINS,
+    AUTO_LOGIN_ON_STARTUP,
+    FLASK_ENV,
+    FLASK_SECRET_KEY,
+    IS_PRODUCTION,
+    UNIVERSITY_PASSWORD,
+    UNIVERSITY_USERNAME,
+    logger,
+)
 from routes.api import api
 from routes.auth import auth
 from routes.university import university, _login_status
@@ -24,14 +33,20 @@ app.secret_key = FLASK_SECRET_KEY
 # to a temp path, so we're not holding 500 MB in memory.
 app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024  # 500 MB
 
-# CORS — restrict to known origins in production
-_allowed_origins = [
+# CORS — explicit origin list only. No wildcards: flask-cors treats
+# "https://*.vercel.app" as a regex, which would let ANY Vercel app call us.
+# Override with ALLOWED_ORIGINS (comma-separated exact origins).
+_DEFAULT_ORIGINS = [
     "https://bgu-study-organizer.vercel.app",
-    "https://*.vercel.app",
-    "http://localhost:3000",
-    "http://localhost:5000",
+    "https://teepo.app",
 ]
-CORS(app, origins=_allowed_origins if FLASK_ENV == "production" else "*", supports_credentials=False)
+_DEV_ORIGINS = [
+    "http://localhost:3000",
+]
+_allowed_origins = list(ALLOWED_ORIGINS or _DEFAULT_ORIGINS)
+if not IS_PRODUCTION:
+    _allowed_origins += [o for o in _DEV_ORIGINS if o not in _allowed_origins]
+CORS(app, origins=_allowed_origins, supports_credentials=False)
 
 
 @app.after_request
@@ -45,7 +60,7 @@ def add_security_headers(response):
 
 socketio = SocketIO(
     app,
-    cors_allowed_origins=_allowed_origins if IS_PRODUCTION else "*",
+    cors_allowed_origins=_allowed_origins,
     async_mode="threading",
     logger=FLASK_ENV == "development",
     engineio_logger=False,
@@ -71,7 +86,7 @@ def health():
         db.get_client().table("courses").select("id").limit(1).execute()
         checks["supabase"] = "connected"
     except Exception as e:
-        checks["supabase"] = f"error: {e}"
+        checks["supabase"] = "error"
         logger.warning(f"Health check — Supabase error: {e}")
 
     # Claude API (lightweight key check, no actual call)
@@ -85,7 +100,8 @@ def health():
         agent_count = len(getattr(orch, "_local_agents", {}))
         checks["orchestrator"] = f"ok ({agent_count} agents)"
     except Exception as e:
-        checks["orchestrator"] = f"error: {e}"
+        checks["orchestrator"] = "error"
+        logger.warning(f"Health check — orchestrator error: {e}")
 
     all_ok = checks["supabase"] == "connected" and checks["claude_api"] == "configured"
     uptime = int(_time.time() - _start_time)
@@ -143,8 +159,11 @@ def _auto_login_on_startup():
             _login_status[site] = "failed"
 
 
-import threading as _threading
-_threading.Thread(target=_auto_login_on_startup, daemon=True).start()
+# Opt-in only: logging in at boot keeps the owner's university session live
+# on every restart, even when nobody asked for it.
+if AUTO_LOGIN_ON_STARTUP:
+    import threading as _threading
+    _threading.Thread(target=_auto_login_on_startup, daemon=True).start()
 
 
 if __name__ == "__main__":
