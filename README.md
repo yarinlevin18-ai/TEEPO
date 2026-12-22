@@ -2,8 +2,9 @@
 
 > Built by **Yarin Levin** · [yarinlevin.site](https://yarinlevin.site)
 
-<!-- Demo GIF: save it as docs/demo.gif, then remove the comment markers on the next line. -->
-<!-- ![Demo](docs/demo.gif) -->
+![TEEPO home page](docs/screenshot.jpg)
+
+**Live:** https://bgu-study-organizer.vercel.app
 
 Smart study platform for Israeli university students. Unifies Moodle, the university portal, Google Calendar, and an AI study assistant (Claude) into a single Hebrew/RTL interface.
 
