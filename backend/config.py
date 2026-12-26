@@ -6,7 +6,13 @@ load_dotenv()
 
 # ── Logging ────────────────────────────────────────────────────────────
 FLASK_ENV = os.getenv("FLASK_ENV", "development")
-IS_PRODUCTION = FLASK_ENV == "production" or bool(os.getenv("RENDER", ""))
+# Any hosted deploy counts as production, even if FLASK_ENV was never set there
+# (Vercel also builds backend/ as a service and sets VERCEL=1).
+IS_PRODUCTION = (
+    FLASK_ENV == "production"
+    or bool(os.getenv("RENDER", ""))
+    or bool(os.getenv("VERCEL", ""))
+)
 
 logging.basicConfig(
     level=logging.INFO if IS_PRODUCTION else logging.DEBUG,
