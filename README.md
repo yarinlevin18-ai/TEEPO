@@ -1,5 +1,11 @@
 # TEEPO — BGU Study Organizer
 
+> Built by **Yarin Levin** · [yarinlevin.site](https://yarinlevin.site)
+
+![TEEPO home page](docs/screenshot.jpg)
+
+**Live:** https://bgu-study-organizer.vercel.app
+
 Smart study platform for Israeli university students. Unifies Moodle, the university portal, Google Calendar, and an AI study assistant (Claude) into a single Hebrew/RTL interface.
 
 > Full product spec: [`docs/TEEPO_SPEC.md`](docs/TEEPO_SPEC.md)
