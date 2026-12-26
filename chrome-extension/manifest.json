@@ -24,7 +24,7 @@
     "https://www.googleapis.com/*",
     "https://oauth2.googleapis.com/*",
     "http://localhost:3000/*",
-    "https://*.vercel.app/*",
+    "https://bgu-study-organizer.vercel.app/*",
     "https://teepo.app/*"
   ],
 
@@ -90,9 +90,7 @@
   "externally_connectable": {
     "matches": [
       "https://bgu-study-organizer.vercel.app/*",
-      "https://teepo.app/*",
-      "https://*.vercel.app/*",
-      "http://localhost:3000/*"
+      "https://teepo.app/*"
     ]
   }
 }

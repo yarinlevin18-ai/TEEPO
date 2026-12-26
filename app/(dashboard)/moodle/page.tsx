@@ -97,7 +97,7 @@ export default function UniversityConnectPage() {
       }
       pollRef.current = setInterval(async () => {
         try {
-          const r = await fetch(`${BACKEND}/api/university/connect/${site}/poll`)
+          const r = await fetch(`${BACKEND}/api/university/connect/${site}/poll`, { headers: await authHeaders() })
           if (!r.ok) return
           const data = await r.json()
           if (data.connected || data.status === 'failed') {

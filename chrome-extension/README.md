@@ -83,9 +83,18 @@ Application ID on the OAuth client at
 
 ### 3. Point the extension at the right backend
 
-By default the extension talks to `http://localhost:3000`. For any
-other URL — Vercel preview, staging, prod — set `teepoBase` in
-extension storage:
+By default the extension talks to production
+(`https://bgu-study-organizer.vercel.app`). For any other URL, set
+`teepoBase` in extension storage.
+
+Security note: `host_permissions` and `externally_connectable` list only
+the app's own origins (no `*.vercel.app` wildcard, which would let any
+Vercel site message the extension). To test against a Vercel preview or
+`localhost:3000` through the website bridge, add that exact origin to
+`externally_connectable.matches` (and `ALLOWED_EXTERNAL_ORIGINS` in
+`background.js`) in your local copy only, and don't commit it.
+
+To change the base:
 
 1. Open `chrome://extensions`
 2. Find TEEPO → click the **service worker** "inspect" link

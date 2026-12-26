@@ -32,6 +32,10 @@ os.environ.setdefault("SUPABASE_URL", "https://test.supabase.co")
 os.environ.setdefault("SUPABASE_SERVICE_KEY", "test-service-key")
 os.environ.setdefault("SUPABASE_ANON_KEY", "test-anon-key")
 os.environ.setdefault("ANTHROPIC_API_KEY", "test-anthropic-key")
+# The only user allowed to drive the shared Moodle session in tests.
+os.environ.setdefault("TEEPO_OWNER_USER_IDS", "test-owner-id")
+OWNER_USER_ID = "test-owner-id"
+OTHER_USER_ID = "test-other-user-id"
 # Don't set GOOGLE_* — leaving them missing exercises the "server not
 # configured" branch of the auth route, which is what we want to test.
 
@@ -85,3 +89,34 @@ def app(supabase_mock, anthropic_mock):
 def client(app):
     """Flask test client. Use this to make in-process HTTP calls."""
     return app.test_client()
+
+
+@pytest.fixture(autouse=True)
+def _reset_auth_state():
+    """Verified-token cache and rate limiters are module-level; reset them
+    so one test's mocked user never leaks into another."""
+    from services import auth_guard
+    auth_guard._token_cache.clear()
+    auth_guard.breakdown_rate_limiter._hits.clear()
+    auth_guard.chat_rate_limiter._hits.clear()
+    yield
+    auth_guard._token_cache.clear()
+
+
+def _authed_client(app, supabase_mock, user_id: str, token: str):
+    supabase_mock.auth.get_user.return_value = MagicMock(user=MagicMock(id=user_id))
+    c = app.test_client()
+    c.environ_base["HTTP_AUTHORIZATION"] = f"Bearer {token}"
+    return c
+
+
+@pytest.fixture
+def user_client(app, supabase_mock):
+    """Test client whose bearer token verifies as a regular (non-owner) user."""
+    return _authed_client(app, supabase_mock, OTHER_USER_ID, "user-token")
+
+
+@pytest.fixture
+def owner_client(app, supabase_mock):
+    """Test client whose bearer token verifies as the owner on TEEPO_OWNER_USER_IDS."""
+    return _authed_client(app, supabase_mock, OWNER_USER_ID, "owner-token")

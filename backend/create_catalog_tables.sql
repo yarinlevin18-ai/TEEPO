@@ -94,6 +94,9 @@ ALTER TABLE bgu_course_catalog ENABLE ROW LEVEL SECURITY;
 ALTER TABLE student_profile ENABLE ROW LEVEL SECURITY;
 ALTER TABLE student_courses ENABLE ROW LEVEL SECURITY;
 
+-- Catalog tables: public read only. Writes go through the service-role key
+-- (bypasses RLS). student_profile / student_courses get owner-only policies
+-- in migrate_007_drop_open_policies.sql.
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'public_read_departments') THEN
     CREATE POLICY public_read_departments ON bgu_departments FOR SELECT USING (true);
@@ -103,21 +106,6 @@ DO $$ BEGIN
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'public_read_catalog') THEN
     CREATE POLICY public_read_catalog ON bgu_course_catalog FOR SELECT USING (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_departments') THEN
-    CREATE POLICY service_all_departments ON bgu_departments FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_tracks') THEN
-    CREATE POLICY service_all_tracks ON bgu_tracks FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_catalog') THEN
-    CREATE POLICY service_all_catalog ON bgu_course_catalog FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_student_profile') THEN
-    CREATE POLICY service_all_student_profile ON student_profile FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE policyname = 'service_all_student_courses') THEN
-    CREATE POLICY service_all_student_courses ON student_courses FOR ALL USING (true) WITH CHECK (true);
   END IF;
 END $$;
 

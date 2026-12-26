@@ -1,8 +1,16 @@
-"""WebSocket handlers for real-time study buddy chat."""
+"""WebSocket handlers for real-time study buddy chat.
+
+Auth: `connect` stays open so the anonymous wakeup banner works
+(lib/use-wakeup.ts). `join` and `message` require a Supabase access token,
+sent either in the Socket.IO connect `auth` payload ({"token": ...}) or as
+data["token"] on `join`. The user id always comes from the verified token,
+never from the client.
+"""
 import time
 from flask_socketio import SocketIO, emit, join_room
 from orchestrator_wrapper import get_orchestrator
 from services import supabase_client as db
+from services.auth_guard import chat_rate_limiter, verify_token
 from config import logger
 import uuid
 from datetime import datetime
@@ -24,9 +32,14 @@ _COLD_START_WINDOW_SECONDS = 45
 def register_socket_events(socketio: SocketIO):
 
     @socketio.on("connect")
-    def on_connect():
+    def on_connect(auth=None):
         sid = _get_sid()
         _sessions[sid] = {"history": [], "conv_id": None, "user_id": None}
+        # Optional: verify a token sent with the handshake. A missing or bad
+        # token does NOT reject the connection (wakeup events need none).
+        token = auth.get("token") if isinstance(auth, dict) else None
+        if token:
+            _sessions[sid]["user_id"] = verify_token(str(token))
 
         uptime = time.time() - _BOOT_TIME
         is_cold_start = uptime < _COLD_START_WINDOW_SECONDS
@@ -67,16 +80,21 @@ def register_socket_events(socketio: SocketIO):
 
     @socketio.on("join")
     def on_join(data):
-        """Client joins with user_id + optional agent_type room.
-        user_id is validated but not fully verified over WebSocket
-        (JWT auth happens on HTTP requests; WS uses the ID for conversation routing)."""
+        """Client joins its own conversation room. Needs a verified token
+        (connect `auth` or data["token"]); any client-sent user_id is ignored."""
         sid = _get_sid()
-        user_id = str(data.get("user_id", "anonymous"))[:128]  # limit length
+        data = data if isinstance(data, dict) else {}
+        session = _sessions.setdefault(sid, {"history": [], "conv_id": None, "user_id": None})
+        token = data.get("token")
+        if token:
+            session["user_id"] = verify_token(str(token))
+        user_id = session.get("user_id")
+        if not user_id:
+            emit("error", {"message": "נדרשת התחברות", "code": "unauthorized"})
+            return
         agent_type = data.get("agent_type", "study_buddy")
         if agent_type not in ("study_buddy", "academic"):
             agent_type = "study_buddy"
-        if sid in _sessions:
-            _sessions[sid]["user_id"] = user_id
         join_room(f"{user_id}:{agent_type}")
 
         # Load previous conversation
@@ -84,17 +102,22 @@ def register_socket_events(socketio: SocketIO):
             res = db.get_conversations(user_id, agent_type)
             if res.data:
                 conv = res.data[0]
-                _sessions[sid]["conv_id"] = conv["id"]
-                _sessions[sid]["history"] = conv.get("messages", [])
-                emit("history_loaded", {"messages": _sessions[sid]["history"]})
+                session["conv_id"] = conv["id"]
+                session["history"] = conv.get("messages", [])
+                emit("history_loaded", {"messages": session["history"]})
         except Exception as e:
             logger.debug(f"Failed to load conversation history for {user_id}: {e}")
 
     @socketio.on("message")
     def on_message(data):
         sid = _get_sid()
-        session = _sessions.get(sid, {})
-        user_id = session.get("user_id", "anonymous")
+        session = _sessions.get(sid)
+        user_id = session.get("user_id") if session else None
+        if not user_id:
+            emit("error", {"message": "נדרשת התחברות", "code": "unauthorized"})
+            return
+        if not isinstance(data, dict):
+            return
         question: str = str(data.get("text", ""))[:5000]
         # Bumped from 10k → 150k to support NotebookLM-style grounding where
         # the client ships entire PDF text as context. Claude Sonnet 4.5 has
@@ -110,6 +133,10 @@ def register_socket_events(socketio: SocketIO):
             agent_type = "study_buddy"
 
         if not question.strip():
+            return
+
+        if not chat_rate_limiter.allow(user_id):
+            emit("error", {"message": "יותר מדי הודעות. נסה שוב בעוד כמה דקות.", "code": "rate_limited"})
             return
 
         # Emit typing indicator
@@ -139,7 +166,9 @@ def register_socket_events(socketio: SocketIO):
             try:
                 client = db.get_client()
                 # Get course info
-                cr = client.table("courses").select("title,description").eq("id", course_id).limit(1).execute()
+                # Scope to the caller's own course — course_id comes from the client.
+                cr = (client.table("courses").select("title,description")
+                      .eq("id", course_id).eq("user_id", user_id).limit(1).execute())
                 if cr.data:
                     c = cr.data[0]
                     course_name = c.get('title', '')
@@ -148,9 +177,9 @@ def register_socket_events(socketio: SocketIO):
                     if sid in _sessions:
                         _sessions[sid]["course_name"] = course_name
 
-                # Get lessons
-                lr = client.table("lessons").select("title,content,ai_summary").eq("course_id", course_id).order("order_index").limit(20).execute()
-                if lr.data:
+                # Get lessons (only once ownership of the course is confirmed)
+                lr = None if not cr.data else client.table("lessons").select("title,content,ai_summary").eq("course_id", course_id).order("order_index").limit(20).execute()
+                if lr and lr.data:
                     lessons_text = "\n".join([
                         f"- {l.get('title','')}" + (f": {l.get('ai_summary','')[:300]}" if l.get('ai_summary') else "")
                         for l in lr.data
@@ -197,7 +226,7 @@ def register_socket_events(socketio: SocketIO):
 
         except Exception as exc:
             logger.error(f"WebSocket message error (user={user_id}, agent={agent_type}): {exc}")
-            emit("error", {"message": f"שגיאה: {str(exc)}"})
+            emit("error", {"message": "שגיאה בעיבוד ההודעה. נסה שוב."})
 
     # ------------------------------------------------------------------ #
 
