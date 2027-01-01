@@ -5,6 +5,7 @@ import { supabase } from './supabase'
 import type { User, Session } from '@supabase/supabase-js'
 import { isDevAuthBypassEnabled, FAKE_USER, FAKE_SESSION } from './dev-auth-bypass'
 import { refreshGoogleAccessToken, storeGoogleRefreshToken } from './auth-backend'
+import { clearStashedEdits } from './drive-db'
 
 const GOOGLE_TOKEN_KEY = 'smartdesk_google_token'
 const GOOGLE_REFRESH_KEY = 'smartdesk_google_refresh_token'
@@ -78,6 +79,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [googleToken, setGoogleToken] = useState<string | null>(null)
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const refreshInFlightRef = useRef<Promise<string | null> | null>(null)
+  const userIdRef = useRef<string | null | undefined>(undefined)
+  // Goes up when the account changes. A token request that was running then is
+  // for the previous user, and its answer must not be stored for the next one.
+  const accountRef = useRef(0)
 
   // Persist Google token to localStorage
   const persistGoogleToken = useCallback(
@@ -140,6 +145,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // Supabase does NOT rotate the Google provider_token on refreshSession(),
   // so we talk to Google directly via the backend (which holds the client secret).
   const refreshViaBackend = useCallback(async (): Promise<string | null> => {
+    const account = accountRef.current
     let refreshToken: string | null = null
     try { refreshToken = localStorage.getItem(GOOGLE_REFRESH_KEY) } catch {}
 
@@ -154,6 +160,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!jwt && !refreshToken) return null
 
     const result = await refreshGoogleAccessToken({ jwt, localRefreshToken: refreshToken })
+    if (account !== accountRef.current) return null
     if (result.ok) {
       persistGoogleToken(result.accessToken, refreshToken, result.expiresIn)
       return result.accessToken
@@ -170,10 +177,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // Public refresh: backend first, Supabase fallback. Dedupe concurrent callers.
   const refreshGoogleToken = useCallback(async (): Promise<string | null> => {
     if (refreshInFlightRef.current) return refreshInFlightRef.current
+    const account = accountRef.current
     const promise = (async () => {
       // 1. Preferred: backend → Google token endpoint
       const fromBackend = await refreshViaBackend()
       if (fromBackend) return fromBackend
+      if (account !== accountRef.current) return null
       // 2. Fallback: ask Supabase to refresh the whole session
       try {
         const { data, error } = await supabase.auth.refreshSession()
@@ -181,6 +190,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           // Supabase doesn't tell us expires_in for the provider token directly,
           // so ask Google. Fallback to 300s (forces quick re-refresh) if we can't.
           const realExpiry = await fetchGoogleTokenInfo(data.session.provider_token)
+          if (account !== accountRef.current) return null
           persistGoogleToken(
             data.session.provider_token,
             data.session.provider_refresh_token ?? null,
@@ -189,6 +199,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return data.session.provider_token
         }
       } catch {}
+      if (account !== accountRef.current) return null
       // 3. Nothing worked — return whatever we had stored.
       return loadStoredGoogleToken()
     })()
@@ -196,7 +207,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       return await promise
     } finally {
-      refreshInFlightRef.current = null
+      if (refreshInFlightRef.current === promise) refreshInFlightRef.current = null
     }
   }, [refreshViaBackend, persistGoogleToken, loadStoredGoogleToken])
 
@@ -279,6 +290,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // Get initial session
     supabase.auth.getSession()
       .then(async ({ data: { session } }) => {
+        const account = accountRef.current
         setSession(session)
         setUser(session?.user ?? null)
 
@@ -287,6 +299,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           // stale (returning user, Supabase still holds the old one). Ask Google
           // for the real remaining lifetime instead of guessing 3600s.
           const realExpiry = await fetchGoogleTokenInfo(session.provider_token)
+          if (account !== accountRef.current) return
           if (realExpiry === null) {
             // Token is already dead (or tokeninfo unreachable). Persist anyway so
             // callers have something to try, but mark as nearly-expired so the
@@ -324,12 +337,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setSession(session)
         setUser(session?.user ?? null)
 
+        // Another tab signed out or switched accounts. The token held here is
+        // the previous user's and would open their Drive for the next one. That
+        // tab has already replaced or removed the stored token.
+        const userId = session?.user?.id ?? null
+        if (userIdRef.current !== undefined && userIdRef.current !== userId) {
+          accountRef.current++
+          refreshInFlightRef.current = null
+          setGoogleToken(null)
+          loadStoredGoogleToken()
+        }
+        userIdRef.current = userId
+        const account = accountRef.current
+
         try {
           if (session?.provider_token) {
             // Fresh OAuth redirects generally hand us a 3600s-old token, but
             // TOKEN_REFRESHED events can fire with a provider_token that's already
             // mid-life or stale. Always verify with Google.
             const realExpiry = await fetchGoogleTokenInfo(session.provider_token)
+            if (account !== accountRef.current) return
             persistGoogleToken(
               session.provider_token,
               session.provider_refresh_token ?? null,
@@ -392,8 +419,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }
 
   const signOut = async () => {
+    accountRef.current++
+    refreshInFlightRef.current = null
     clearGoogleToken()
     await supabase.auth.signOut()
+    clearStashedEdits()
     setUser(null)
     setSession(null)
   }

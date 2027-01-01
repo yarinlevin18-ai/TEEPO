@@ -450,6 +450,7 @@ async function doImportDiscovered() {
     if (!res.ok) throw new Error(data.detail || data.error || `HTTP ${res.status}`)
 
     setProgress(selected.length, selected.length)
+    void tellTeepoTabs(base)
     // Folders are no longer pre-created on import. Auto-classification on
     // import was also removed at user request — courses land raw and the
     // user assigns שנה/סמסטר manually on /summaries, then clicks
@@ -467,6 +468,20 @@ async function doImportDiscovered() {
   } catch (e) {
     console.warn('[popup] import failed', e)
     showError('ייבוא נכשל: ' + ((e && e.message) || e))
+  }
+}
+
+/** Tell open TEEPO tabs to read the DB again, so the new courses show up. */
+async function tellTeepoTabs(base) {
+  try {
+    const tabs = await chrome.tabs.query({ url: `${new URL(base).origin}/*` })
+    await Promise.allSettled(tabs.map((tab) => chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => { window.dispatchEvent(new Event('teepo:db-changed')) },
+    })))
+  } catch (e) {
+    // The import itself worked; the tab picks the courses up on its next save.
+    console.warn('[popup] could not tell TEEPO tabs', e)
   }
 }
 

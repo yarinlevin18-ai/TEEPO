@@ -16,10 +16,12 @@ import {
 import { useAuth } from './auth-context'
 import { isDevAuthBypassEnabled } from './dev-auth-bypass'
 import {
-  DriveDB, DriveDBHandle, EMPTY_DB, loadDB, newId, saveDB,
-  saveDBDebounced, flushPendingSave, hasPendingSave, probeTokenScopes,
+  DriveDB, DriveDBHandle, DriveScopeError, EMPTY_DB, SAVE_DEBOUNCE_MS, loadDB, newId,
+  overwriteDB, queueSave, scheduleFlush, flushPendingSave, hasPendingSave,
+  stashPendingEdits, setDBListener, setDBOwner, isDBOwner, probeTokenScopes,
   StudentProfile, StudentCourse,
 } from './drive-db'
+import { calcCourseProgress } from './drive-db-merge'
 import { ensureCourseFolders, ensurePath, moveFolder, pathForCourse, sanitizeFolderName } from './drive-folders'
 import type {
   Course, Lesson, StudyTask, Assignment, CourseNote, EventNote, UserSettings,
@@ -39,10 +41,13 @@ interface DBContextType {
   ready: boolean
   loading: boolean
   error: string | null
+  /** True when `error` is about saving: the edits are on screen, not in Drive. */
+  saveFailed: boolean
   /** True when we have a Google token AND have successfully loaded the DB at least once. */
   driveConnected: boolean
   /** True when the user is signed in but we have no Google token at all. */
   driveMissing: boolean
+  /** Read the DB from Drive again. Unsaved edits are kept and then saved. */
   reload: () => Promise<void>
 
   // Courses
@@ -134,12 +139,11 @@ interface DBContextType {
 
 const DBContext = createContext<DBContextType | undefined>(undefined)
 
-function calcCourseProgress(lessons: Lesson[], courseId: string): number {
-  const courseLessons = lessons.filter(l => l.course_id === courseId)
-  if (courseLessons.length === 0) return 0
-  const completed = courseLessons.filter(l => l.is_completed).length
-  return Math.round((completed / courseLessons.length) * 100)
-}
+/** Longest pause between two tries of a failing save. */
+const MAX_RETRY_MS = 5 * 60_000
+
+/** Dispatched on `window` by the Chrome extension after it imported courses. */
+const DB_CHANGED_EVENT = 'teepo:db-changed'
 
 export function DBProvider({ children }: { children: React.ReactNode }) {
   const { user, googleToken, refreshGoogleToken } = useAuth()
@@ -147,10 +151,26 @@ export function DBProvider({ children }: { children: React.ReactNode }) {
   const [handle, setHandle] = useState<DriveDBHandle | null>(null)
   const [ready, setReady] = useState(false)
   const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const error = loadError ?? saveError
+  const saveFailed = !loadError && !!saveError
 
-  // Pending-save state lives in `lib/drive-db` (see `saveDBDebounced`). We
-  // don't keep a timer or pending DB here anymore — that was duplicated state.
+  // Pending-save state lives in `lib/drive-db` (see `queueSave`). We don't keep
+  // a timer or pending DB here anymore — that was duplicated state.
+
+  // What is on screen, readable between renders: an edit has to build on the
+  // edit or merge right before it.
+  const dbRef = useRef<DriveDB>(db)
+  // Edits are queued only once the screen shows a loaded DB. Saving an edit
+  // made on the empty starting state would read as "everything deleted".
+  const loadedRef = useRef(false)
+  const failuresRef = useRef(0)
+
+  const show = useCallback((next: DriveDB) => {
+    dbRef.current = next
+    setDb(next)
+  }, [])
 
   // Run a Drive operation, retrying once with a refreshed token on 401.
   const withToken = useCallback(async <T,>(
@@ -162,13 +182,39 @@ export function DBProvider({ children }: { children: React.ReactNode }) {
     try {
       return await op(token)
     } catch (e: any) {
-      if (typeof e?.message === 'string' && /401|403/.test(e.message)) {
+      const expired = e instanceof DriveScopeError && e.reason === 'token_invalid'
+      if (expired || (typeof e?.message === 'string' && /401|403/.test(e.message))) {
         const fresh = await refreshGoogleToken()
         if (fresh) return await op(fresh)
       }
       throw e
     }
   }, [googleToken, refreshGoogleToken])
+
+  // Save what is pending. On failure the edits stay pending and we try again
+  // by ourselves, less and less often.
+  const flushNow = useCallback(async () => {
+    try {
+      const saved = await withToken(t => flushPendingSave(t))
+      failuresRef.current = 0
+      setSaveError(null)
+      // A save reads the file too, so an earlier failed reload no longer matters.
+      if (saved) setLoadError(null)
+    } catch (e) {
+      setSaveError((e as Error)?.message || 'שמירה ל-Drive נכשלה')
+      scheduleFlush(Math.min(SAVE_DEBOUNCE_MS * 2 ** failuresRef.current++, MAX_RETRY_MS))
+    }
+  }, [withToken])
+
+  useEffect(() => {
+    setDBListener({
+      changed: next => {
+        loadedRef.current = true
+        show(next)
+      },
+      flush: () => { void flushNow() },
+    })
+  }, [show, flushNow])
 
   // Load DB on mount / when token becomes available
   const reload = useCallback(async () => {
@@ -178,20 +224,23 @@ export function DBProvider({ children }: { children: React.ReactNode }) {
     // Run fully in-memory instead: empty DB, ready immediately, mutations
     // work optimistically for the session and are simply not persisted.
     if (isDevAuthBypassEnabled()) {
-      setDb({ ...EMPTY_DB, updated_at: new Date().toISOString() })
+      show({ ...EMPTY_DB, updated_at: new Date().toISOString() })
       setHandle(null)
       setReady(true)
       setLoading(false)
-      setError(null)
+      setLoadError(null)
       return
     }
     setLoading(true)
-    setError(null)
+    setLoadError(null)
     try {
-      const { db: loaded, handle: h } = await withToken(t => loadDB(t))
-      setDb(loaded)
-      setHandle(h)
+      // The listener above puts the result on screen.
+      const loaded = await withToken(async t => (isDBOwner(user.id) ? loadDB(t) : null))
+      if (!loaded) return // signed out, or another user, in the meantime
+      setHandle(loaded.handle)
       setReady(true)
+      if (hasPendingSave()) void flushNow()
+      else setSaveError(null) // a restore dropped the edits that had failed to save
     } catch (e: any) {
       // If Drive rejected us, probe the token to give the user an accurate
       // cause (scope missing vs API disabled vs expired) instead of a raw 403.
@@ -208,69 +257,70 @@ export function DBProvider({ children }: { children: React.ReactNode }) {
           }
         }
       } catch {}
-      setError(message)
+      setLoadError(message)
     } finally {
       setLoading(false)
     }
-  }, [user, withToken, googleToken, refreshGoogleToken])
+  }, [user, withToken, flushNow, show, googleToken, refreshGoogleToken])
 
   // Load once per (user, token) pair — don't retry in a loop on failure.
   const attemptedRef = useRef<string | null>(null)
   useEffect(() => {
-    if (!user) {
-      setDb(EMPTY_DB)
+    // A change of user without a page load happens when another tab signs in.
+    if (setDBOwner(user?.id ?? null) || !user) {
+      loadedRef.current = false
+      show(EMPTY_DB)
       setHandle(null)
       setReady(false)
-      setError(null)
+      setLoadError(null)
+      setSaveError(null)
       attemptedRef.current = null
-      return
     }
-    if (!googleToken) return
+    if (!user || !googleToken) return
     const key = `${user.id}::${googleToken.slice(0, 12)}`
     if (attemptedRef.current === key) return
     attemptedRef.current = key
     reload()
-  }, [user, googleToken, reload])
+  }, [user, googleToken, reload, show])
 
-  // Schedule a debounced save. The actual 30-second timer + batching live in
-  // `lib/drive-db` so writes from any context (workers, signOut handlers) share
-  // the same queue. We just kick it and react to the eventual settled Promise.
-  const scheduleSave = useCallback((next: DriveDB) => {
-    if (!handle) return
-    withToken(t => saveDBDebounced(t, handle, next))
-      .then(saved => setDb(prev => ({ ...prev, updated_at: saved.updated_at })))
-      .catch(e => setError(e?.message || 'שמירה ל-Drive נכשלה'))
-  }, [handle, withToken])
-
-  // Flush any pending save on unmount or tab close — the 30s window means a
-  // user closing the tab mid-edit would otherwise lose their last changes.
+  // Courses the extension imported show up without a page refresh.
   useEffect(() => {
-    const onBeforeUnload = () => {
-      // Synchronous best-effort. We can't await here; the request may or may
-      // not get through before the tab dies. Better than dropping the write.
-      if (hasPendingSave()) {
-        void withToken(t => flushPendingSave(t)).catch(() => {})
-      }
-    }
-    window.addEventListener('beforeunload', onBeforeUnload)
-    return () => {
-      window.removeEventListener('beforeunload', onBeforeUnload)
-      // Component unmount: fire any pending save (e.g. user signing out, route
-      // change) so we don't discard the last 30 seconds of edits.
-      if (hasPendingSave()) {
-        void withToken(t => flushPendingSave(t)).catch(() => {})
-      }
-    }
-  }, [withToken])
+    const onChanged = () => { void reload() }
+    window.addEventListener(DB_CHANGED_EVENT, onChanged)
+    return () => window.removeEventListener(DB_CHANGED_EVENT, onChanged)
+  }, [reload])
 
-  // Generic mutator: applies `fn` to the current DB, updates state, schedules save
+  // Save early when the tab is hidden or closed — the 30s window means a user
+  // closing it mid-edit would otherwise lose their last changes. A closing tab
+  // may not get to finish the save, so the edits are also kept in the browser
+  // for the next load.
+  useEffect(() => {
+    const saveBeforeLeaving = () => {
+      if (!hasPendingSave()) return
+      stashPendingEdits()
+      void flushNow()
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') saveBeforeLeaving()
+    }
+    window.addEventListener('pagehide', saveBeforeLeaving)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('pagehide', saveBeforeLeaving)
+      document.removeEventListener('visibilitychange', onVisibility)
+      // Component unmount or a new token (e.g. user signing out, route change):
+      // fire any pending save so we don't discard the last 30 seconds of edits.
+      if (hasPendingSave()) void flushNow()
+    }
+  }, [flushNow])
+
+  // Generic mutator: applies `fn` to the current DB, updates state, and queues a
+  // debounced save. The 30-second timer + batching live in `lib/drive-db`.
   const mutate = useCallback((fn: (db: DriveDB) => DriveDB) => {
-    setDb(prev => {
-      const next = fn(prev)
-      scheduleSave(next)
-      return next
-    })
-  }, [scheduleSave])
+    const next = fn(dbRef.current)
+    show(next)
+    if (loadedRef.current) queueSave(next)
+  }, [show])
 
   // ── Courses ────────────────────────────────────────────────
   const createCourse = useCallback(async (input: Partial<Course> & { title: string }): Promise<Course> => {
@@ -529,14 +579,10 @@ export function DBProvider({ children }: { children: React.ReactNode }) {
   // feedback ("saved!") on real persistence instead of in-memory mutation.
   const flushSave = useCallback(async (): Promise<void> => {
     if (!handle || !hasPendingSave()) return
-    try {
-      await withToken(t => flushPendingSave(t))
-    } catch (e) {
-      // Surface to error state so callers can react, but don't throw — the
-      // in-memory state is already correct, only the Drive sync failed.
-      setError((e as Error)?.message || 'שמירה ל-Drive נכשלה')
-    }
-  }, [handle, withToken])
+    // Failure goes to the error state so callers can react, but doesn't throw —
+    // the in-memory state is already correct, only the Drive sync failed.
+    await flushNow()
+  }, [handle, flushNow])
 
   const replaceCourses = useCallback(async (courses: Course[]) => {
     mutate(d => ({ ...d, courses }))
@@ -837,15 +883,11 @@ export function DBProvider({ children }: { children: React.ReactNode }) {
       }
     }
 
-    // 2. Overwrite db.json with EMPTY_DB. We flush any pending debounced
-    //    save FIRST so it doesn't overwrite us a second later.
-    await withToken(t => flushPendingSave(t))
-    const fresh: DriveDB = { ...EMPTY_DB, updated_at: new Date().toISOString() }
-    await withToken(t => saveDB(t, handle, fresh))
-
-    // 3. Reset in-memory state so the UI shows the wipe immediately,
-    //    without waiting for a page reload.
-    setDb(fresh)
+    // 2. Overwrite db.json with EMPTY_DB. This also drops any pending save, so
+    //    it can't bring data back a second later, and resets the in-memory
+    //    state so the UI shows the wipe immediately.
+    await withToken(t => overwriteDB(t, handle, EMPTY_DB))
+    setSaveError(null)
 
     return { trashedFolders: trashed }
   }, [handle, withToken])
@@ -854,7 +896,7 @@ export function DBProvider({ children }: { children: React.ReactNode }) {
   const driveMissing = !!user && !googleToken
 
   const value = useMemo<DBContextType>(() => ({
-    db, handle, ready, loading, error, driveConnected, driveMissing, reload,
+    db, handle, ready, loading, error, saveFailed, driveConnected, driveMissing, reload,
     createCourse, updateCourse, deleteCourse,
     createLesson, updateLesson, deleteLesson,
     createTask, updateTask, deleteTask,
@@ -866,7 +908,7 @@ export function DBProvider({ children }: { children: React.ReactNode }) {
     setStudentProfile, upsertStudentCourse, upsertStudentCoursesBulk, removeStudentCourse,
     syncCourseFolders, syncAllCourseFolders, reclassifyCourse, resetAccountData, flushSave,
   }), [
-    db, handle, ready, loading, error, driveConnected, driveMissing, reload,
+    db, handle, ready, loading, error, saveFailed, driveConnected, driveMissing, reload,
     createCourse, updateCourse, deleteCourse,
     createLesson, updateLesson, deleteLesson,
     createTask, updateTask, deleteTask,
