@@ -348,7 +348,7 @@ export async function POST(req: NextRequest) {
     // Use that row, or the merge would keep both.
     const known = new Set(courses.map((c) => c.id))
     const addedMeanwhile = ((latestDB.courses ?? []) as CourseRecord[]).filter((c) => !known.has(c.id))
-    const loadedIds = new Set((loadedDB.courses ?? []).map((c) => c.id))
+    const loadedIds = new Set(((loadedDB.courses ?? []) as CourseRecord[]).map((c) => c.id))
     nextDB.courses = courses.map((c) => {
       if (loadedIds.has(c.id)) return c
       const at = findCourse(addedMeanwhile, {
