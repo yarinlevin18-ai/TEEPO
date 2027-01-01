@@ -16,8 +16,9 @@
  *
  * What this protects against:
  *   1. Accidental delete-everything in the UI
- *   2. Multi-device write races (last-write-wins per drive-db.ts; restore
- *      lets the user roll back if they catch it)
+ *   2. Multi-device write races (drive-db.ts merges, but two devices saving in
+ *      the same instant can still overwrite each other; restore lets the user
+ *      roll back if they catch it)
  *   3. Schema migration bugs (a v1 → v2 migration regression can be undone)
  *
  * What this does NOT protect against:
@@ -31,6 +32,8 @@ import {
   DRIVE_UPLOAD_INTERNAL as DRIVE_UPLOAD,
   driveFetch,
   findByName,
+  flushPendingSave,
+  overwriteDB,
   type DriveDB,
   type DriveDBHandle,
 } from './drive-db'
@@ -232,6 +235,8 @@ export async function restoreSnapshot(
   // fail the restore if reading current state fails — the user explicitly
   // chose to overwrite.
   try {
+    // Unsaved edits belong in the "before" snapshot too. The restore drops them.
+    await flushPendingSave(token)
     const currentRes = await driveFetch(
       token,
       `${DRIVE_API}/files/${handle.fileId}?alt=media`,
@@ -245,19 +250,7 @@ export async function restoreSnapshot(
   }
 
   // Overwrite live db.json with the snapshot contents.
-  const restored: DriveDB = { ...snapshotDb, updated_at: new Date().toISOString() }
-  const res = await driveFetch(
-    token,
-    `${DRIVE_UPLOAD}/files/${handle.fileId}?uploadType=media`,
-    {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(restored),
-    },
-  )
-  if (!res.ok) throw new Error(`Failed to overwrite db.json: ${res.status}`)
-
-  return restored
+  return overwriteDB(token, handle, snapshotDb)
 }
 
 /**

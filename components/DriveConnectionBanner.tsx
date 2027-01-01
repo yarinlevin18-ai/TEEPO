@@ -6,6 +6,7 @@
  * Conditions (any one):
  *   • Signed in but no Google token at all (e.g. signed in via email/password).
  *   • Token exists but the DB load failed (wrong scope, revoked access, etc.).
+ *   • A save failed. The edits are still on screen and "try again" saves them.
  *
  * Offers a one-click "reconnect" that clears the stored token and re-runs the
  * OAuth flow with `prompt=consent` so Google re-asks for the drive.file scope.
@@ -20,7 +21,7 @@ import { useDB } from '@/lib/db-context'
 
 export default function DriveConnectionBanner() {
   const { reconnectGoogle } = useAuth()
-  const { driveConnected, driveMissing, error, reload, loading } = useDB()
+  const { driveConnected, driveMissing, error, saveFailed, reload, loading } = useDB()
   const [reconnecting, setReconnecting] = useState(false)
 
   // Nothing to show: either signed out, or Drive is working.
@@ -62,10 +63,13 @@ export default function DriveConnectionBanner() {
         </div>
         <div className="flex-1 min-w-0">
           <h4 className="text-sm font-medium" style={{ color: 'var(--accent)' }}>
-            Google Drive לא מחובר
+            {saveFailed && !driveMissing
+              ? 'השינויים האחרונים עדיין לא נשמרו ב-Google Drive'
+              : 'Google Drive לא מחובר'}
           </h4>
           <p className="text-xs text-ink-muted mt-0.5 leading-relaxed">
             {message}
+            {saveFailed && ' השינויים עדיין כאן, וננסה לשמור אותם שוב.'}
           </p>
         </div>
         <div className="flex items-center gap-2 flex-shrink-0">

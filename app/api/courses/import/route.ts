@@ -15,7 +15,8 @@
  *          can refine its semester/year metadata.
  *        - If existing → only overwrite metadata that's not user-edited
  *          (don't clobber a manual semester/year set in /courses).
- *   4. Upload the merged db.json back.
+ *   4. Read db.json again, merge in whatever the site saved meanwhile
+ *      (step 3 can take a while), and upload the result.
  *
  * Response: { added, updated, skipped, total }
  *
@@ -27,6 +28,7 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server'
+import { mergeDB } from '@/lib/drive-db-merge'
 // classifyCourse / computeYearOfStudy were used here for auto-classification
 // during import. They were removed at user request — every course now lands
 // raw and the user classifies manually on /summaries. The helpers still
@@ -144,6 +146,17 @@ async function ensureCourseFolders(
   return { course: courseFolder, lessons, assignments, notes }
 }
 
+/** Match preference: source_url > moodle_id > exact title. */
+function findCourse(
+  courses: CourseRecord[], wanted: { url?: string; moodle_id?: unknown; title: string },
+): number {
+  return courses.findIndex((c) => {
+    if (wanted.url && c.source_url === wanted.url) return true
+    if (wanted.moodle_id && (c as any).moodle_id === wanted.moodle_id) return true
+    return c.title?.trim() === wanted.title
+  })
+}
+
 function corsHeaders(): Record<string, string> {
   return {
     'Access-Control-Allow-Origin': '*',
@@ -182,6 +195,8 @@ export async function POST(req: NextRequest) {
 
   try {
     const { folderId, dbFileId, db } = await loadDriveDB(token)
+    // The courses below are edited in place, so keep the original to merge by.
+    const loadedDB = structuredClone(db)
 
     const courses: CourseRecord[] = Array.isArray(db.courses) ? db.courses : []
     let added = 0
@@ -199,12 +214,7 @@ export async function POST(req: NextRequest) {
       const title = (inc.title ?? '').trim()
       if (!title) { skipped++; continue }
 
-      // Match preference: source_url > moodle_id > exact title.
-      const idx = courses.findIndex((c) => {
-        if (inc.url && c.source_url === inc.url) return true
-        if (inc.moodle_id && (c as any).moodle_id === inc.moodle_id) return true
-        return c.title?.trim() === title
-      })
+      const idx = findCourse(courses, { url: inc.url, moodle_id: inc.moodle_id, title })
 
       if (idx === -1) {
         // New course. ID format mirrors the client's newId('course') so
@@ -333,11 +343,28 @@ export async function POST(req: NextRequest) {
       courses,
       updated_at: new Date().toISOString(),
     }
-    await uploadDB(token, dbFileId, nextDB)
+    const latestDB = await readDB(token, dbFileId)
+    // Another import may have added the same course meanwhile, under its own id.
+    // Use that row, or the merge would keep both.
+    const known = new Set(courses.map((c) => c.id))
+    const addedMeanwhile = ((latestDB.courses ?? []) as CourseRecord[]).filter((c) => !known.has(c.id))
+    const loadedIds = new Set(((loadedDB.courses ?? []) as CourseRecord[]).map((c) => c.id))
+    nextDB.courses = courses.map((c) => {
+      if (loadedIds.has(c.id)) return c
+      const at = findCourse(addedMeanwhile, {
+        url: c.source_url, moodle_id: (c as any).moodle_id, title: c.title.trim(),
+      })
+      if (at === -1) return c
+      added--
+      skipped++
+      return { ...c, ...addedMeanwhile[at] }
+    })
+    const savedDB = mergeDB(loadedDB, nextDB, latestDB)
+    await uploadDB(token, dbFileId, savedDB)
 
     // Count courses that don't have Drive folders yet — the popup uses this
     // to tell the user how many need classification + folder creation.
-    const needFoldersCount = courses.filter(
+    const needFoldersCount = savedDB.courses.filter(
       (c) => !c.drive_folder_ids?.course,
     ).length
 
@@ -346,7 +373,7 @@ export async function POST(req: NextRequest) {
         added,
         updated,
         skipped,
-        total: courses.length,
+        total: savedDB.courses.length,
         folderId,
         // folders_created/folders_failed will normally both be 0 now — we
         // only re-provision existing courses whose path changed or whose
@@ -432,13 +459,19 @@ async function loadDriveDB(token: string): Promise<{ folderId: string; dbFileId:
   let dbFileId: string | undefined = meta.files?.[0]?.id
   if (!dbFileId) {
     dbFileId = await createDBFile(token, folderId)
-    return { folderId, dbFileId, db: { ...EMPTY_DB } }
+    // A deep copy: the import adds to db.courses in place, and EMPTY_DB is shared
+    // by every request this server handles.
+    return { folderId, dbFileId, db: structuredClone(EMPTY_DB) }
   }
 
   // 3. Download existing content.
-  const contentRes = await driveFetch(token, `${DRIVE_API}/files/${dbFileId}?alt=media`)
-  const db = await contentRes.json()
+  const db = await readDB(token, dbFileId)
   return { folderId, dbFileId, db }
+}
+
+async function readDB(token: string, fileId: string): Promise<any> {
+  const res = await driveFetch(token, `${DRIVE_API}/files/${fileId}?alt=media`)
+  return res.json()
 }
 
 async function uploadDB(token: string, fileId: string, db: any): Promise<void> {
